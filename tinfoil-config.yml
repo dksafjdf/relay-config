@@ -36,33 +36,24 @@ containers:
           echo "-- egress from probe (expect none)"; curl -s -m 5 -o /dev/null -w '%{http_code}\n' https://example.com || echo blocked
         } > $o 2>&1
         i=0; until curl -s -m 3 http://browser:8081/ > /tmp/b; do i=$((i+1)); [ $i -gt 60 ] && break; sleep 2; done
-        echo "-- cdp across containers"; curl -s -m 5 http://browser:9222/json/version >> $o 2>&1 || echo "cdp unreachable" >> $o
+        echo "-- cdp across containers" >> $o
+        i=0; until curl -s -m 3 http://browser:9223/json/version >> $o 2>&1; do i=$((i+1)); [ $i -gt 60 ] && break; sleep 2; done
+        t=$(date +%s); curl -s -m 60 -X PUT "http://browser:9223/json/new?https://fellowproducts.com/" >> $o 2>&1; echo "open took $(($(date +%s)-t))s" >> $o
+        sleep 15; curl -s -m 5 http://browser:8081/ > /tmp/b
         while true; do { printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n'; cat $o /tmp/b; } | nc -l -p 8080; curl -s -m 3 http://browser:8081/ > /tmp/b; done
   - name: browser
     image: "docker.io/zenika/alpine-chrome@sha256:eb3378c1ed0079f94db054a5fe1aaa790a254ec0d6bbc67eda052420d86a179d"
     networks: [web, internal]
     tmpfs:
-      /tmp: "size=512m"
+      /tmp: "size=1g"
     entrypoint: ["sh", "-c"]
     command:
       - |
         o=/tmp/out
-        {
-          echo "== browser"; id
-          grep -E 'Cap(Inh|Prm|Eff|Bnd)|Seccomp|NoNewPrivs' /proc/self/status
-          cat /proc/sys/user/max_user_namespaces /proc/sys/kernel/unprivileged_userns_clone 2>&1
-          ls -la /run/tinfoil /tinfoil 2>&1
-          echo "-- unshare -U"; unshare -U true 2>&1 && echo "userns ok" || echo "userns refused"
-          free -m; nproc
-          echo "-- egress"; wget -q -T 8 -O - https://api.ipify.org 2>&1; echo
-          wget -q -T 8 -O /dev/null https://example.com && echo "example.com ok" || echo "example.com failed"
-          echo "-- chromium with its sandbox"
-          t0=$(date +%s)
-          chromium-browser --headless --disable-gpu --user-data-dir=/tmp/p --remote-debugging-address=0.0.0.0 --remote-debugging-port=9222 about:blank > /tmp/chrome.log 2>&1 &
-          sleep 8; echo "after $(( $(date +%s) - t0 ))s:"; head -c 1500 /tmp/chrome.log
-          ps 2>&1 | grep -c chromium
-          echo "-- chromium dump-dom (sandbox)"; chromium-browser --headless --disable-gpu --user-data-dir=/tmp/q --dump-dom https://example.com 2>&1 | head -c 400
-        } > $o 2>&1
+        echo "== browser, no sandbox, CDP on the internal network" > $o
+        chromium-browser --headless --no-sandbox --disable-gpu --user-data-dir=/tmp/p --remote-debugging-address=0.0.0.0 --remote-debugging-port=9223 about:blank > /tmp/chrome.log 2>&1 &
+        sleep 5; head -c 600 /tmp/chrome.log >> $o; netstat -ltn 2>&1 >> $o
+        ( sleep 60; echo "-- memory after a shop page" >> $o; free -m >> $o; ps -o pid,rss,args 2>/dev/null | grep -c chromium >> $o ) &
         while true; do { printf 'HTTP/1.0 200 OK\r\n\r\n'; cat $o; } | nc -l -p 8081; done
 
 shim:
