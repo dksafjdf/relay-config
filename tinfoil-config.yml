@@ -1,0 +1,71 @@
+# Probe of the runtime: what a container may do. Not a service.
+cvm-version: 0.14.19
+cpus: 2
+memory: 8192
+
+attested-keys:
+  - id: box
+    key: x25519
+    uid: 100
+    gid: 101
+
+networks:
+  web:
+    egress: open
+  internal: {}
+
+containers:
+  - name: probe
+    image: "docker.io/curlimages/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93"
+    attestation: true
+    keys: [box]
+    networks: [internal]
+    tmpfs:
+      /tmp: "size=64m"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        o=/tmp/out
+        {
+          echo "== probe $(date -u +%FT%TZ)"; id; uname -a
+          grep -E 'Cap(Inh|Prm|Eff|Bnd)|Seccomp|NoNewPrivs' /proc/self/status
+          ls -la /run/tinfoil/keys/box /tinfoil 2>&1
+          echo "-- attestation"; n=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          curl -s -o /tmp/att -w '%{http_code} %{size_download}\n' --unix-socket /tinfoil/attestation.sock "http://localhost/.well-known/tinfoil-attestation?nonce=$n"
+          head -c 300 /tmp/att; echo
+          echo "-- egress from probe (expect none)"; curl -s -m 5 -o /dev/null -w '%{http_code}\n' https://example.com || echo blocked
+        } > $o 2>&1
+        i=0; until curl -s -m 3 http://browser:8081/ > /tmp/b; do i=$((i+1)); [ $i -gt 60 ] && break; sleep 2; done
+        echo "-- cdp across containers"; curl -s -m 5 http://browser:9222/json/version >> $o 2>&1 || echo "cdp unreachable" >> $o
+        while true; do { printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n'; cat $o /tmp/b; } | nc -l -p 8080; curl -s -m 3 http://browser:8081/ > /tmp/b; done
+  - name: browser
+    image: "docker.io/zenika/alpine-chrome@sha256:eb3378c1ed0079f94db054a5fe1aaa790a254ec0d6bbc67eda052420d86a179d"
+    networks: [web, internal]
+    tmpfs:
+      /tmp: "size=512m"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        o=/tmp/out
+        {
+          echo "== browser"; id
+          grep -E 'Cap(Inh|Prm|Eff|Bnd)|Seccomp|NoNewPrivs' /proc/self/status
+          cat /proc/sys/user/max_user_namespaces /proc/sys/kernel/unprivileged_userns_clone 2>&1
+          ls -la /run/tinfoil /tinfoil 2>&1
+          echo "-- unshare -U"; unshare -U true 2>&1 && echo "userns ok" || echo "userns refused"
+          free -m; nproc
+          echo "-- egress"; wget -q -T 8 -O - https://api.ipify.org 2>&1; echo
+          wget -q -T 8 -O /dev/null https://example.com && echo "example.com ok" || echo "example.com failed"
+          echo "-- chromium with its sandbox"
+          t0=$(date +%s)
+          chromium-browser --headless --disable-gpu --user-data-dir=/tmp/p --remote-debugging-address=0.0.0.0 --remote-debugging-port=9222 about:blank > /tmp/chrome.log 2>&1 &
+          sleep 8; echo "after $(( $(date +%s) - t0 ))s:"; head -c 1500 /tmp/chrome.log
+          ps 2>&1 | grep -c chromium
+          echo "-- chromium dump-dom (sandbox)"; chromium-browser --headless --disable-gpu --user-data-dir=/tmp/q --dump-dom https://example.com 2>&1 | head -c 400
+        } > $o 2>&1
+        while true; do { printf 'HTTP/1.0 200 OK\r\n\r\n'; cat $o; } | nc -l -p 8081; done
+
+shim:
+  upstream-port: 8080
+  paths:
+    - /*
